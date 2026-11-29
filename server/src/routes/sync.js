@@ -3,6 +3,7 @@ const mongoose = require('mongoose');
 const TelegramAccount = require('../models/TelegramAccount');
 const Chat = require('../models/Chat');
 const Message = require('../models/Message');
+
 const { requireAuth } = require('../middleware/auth');
 const { upsertContactAndDetectDuplicate } = require('../services/duplicateDetection');
 
@@ -317,6 +318,59 @@ router.post('/chats/:chatId/read', async (req, res) => {
     console.warn('[sync] mark read error:', err.message);
     return res.status(500).json({ error: err.message });
   }
+});
+
+/**
+ * Batched offline mutation flush.
+ * Body: { mutations: [{ type, id, payload }] }
+ * type in: archive | block | transfer | read
+ */
+router.post('/mutations', async (req, res) => {
+  const mutations = Array.isArray(req.body?.mutations) ? req.body.mutations : [];
+  if (mutations.length === 0) return res.json({ results: [] });
+
+  const results = [];
+  for (const m of mutations) {
+    try {
+      const type = String(m?.type || '');
+      const id = String(m?.id || '');
+      const payload = m?.payload || {};
+      let chat = null;
+      if (mongoose.Types.ObjectId.isValid(id)) {
+        chat = await Chat.findOne({ _id: id, orgId: req.auth.orgId });
+      }
+      if (!chat) {
+        chat = await Chat.findOne({ externalChatId: id, orgId: req.auth.orgId });
+      }
+
+      if (type === 'read') {
+        await Chat.updateMany({ orgId: req.auth.orgId, $or: [{ _id: mongoose.Types.ObjectId.isValid(id) ? id : null }, { externalChatId: id }] }, { $set: { unreadCount: 0 } });
+        results.push({ id: m.queueId ?? id, ok: true });
+        continue;
+      }
+
+      if (!chat) throw new Error('chat not found');
+
+      if (type === 'archive') {
+        chat.isArchived = !!payload.isArchived;
+        await chat.save();
+      } else if (type === 'block') {
+        chat.isBlocked = !!payload.isBlocked;
+        await chat.save();
+      } else if (type === 'transfer') {
+        chat.isTransferred = payload.isTransferred !== false;
+        await chat.save();
+      } else {
+        throw new Error('unknown mutation type');
+      }
+
+      results.push({ id: m.queueId ?? id, ok: true });
+    } catch (err) {
+      results.push({ id: m.queueId ?? m?.id, ok: false, error: err.message });
+    }
+  }
+
+  return res.json({ results });
 });
 
 module.exports = router;

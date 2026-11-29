@@ -10,7 +10,7 @@ import { TelegramClient, Api } from 'telegram';
 import { StringSession } from 'telegram/sessions';
 import { computeCheck } from 'telegram/Password';
 import { NewMessage, NewMessageEvent } from 'telegram/events';
-import { saveSession, loadSession } from './secureStorage';
+import { saveSession, loadSession, deleteSession } from './secureStorage';
 import QRCode from 'qrcode';
 
 const API_ID = Number(import.meta.env.VITE_TELEGRAM_API_ID || 0);
@@ -84,7 +84,7 @@ export async function requestTelegramPhoneCode(
 
   const session = new StringSession('');
   const client = new TelegramClient(session, API_ID, API_HASH, {
-    connectionRetries: 5,
+    connectionRetries: 10,
     useWSS: true, // Secure WebSocket connection
     deviceModel: 'Telegram Desktop',
     systemVersion: 'Windows 11',
@@ -315,7 +315,7 @@ export async function startTelegramQrLogin(
 
   const session = new StringSession('');
   const client = new TelegramClient(session, API_ID, API_HASH, {
-    connectionRetries: 5,
+    connectionRetries: 10,
     useWSS: true,
     deviceModel: 'Desktop Windows',
     systemVersion: 'Windows 11',
@@ -426,6 +426,19 @@ const clientCache = new Map<string, TelegramClient>();
 // sockets with the same auth key — Telegram then pushes updates to only one of
 // them, and handlers attached to the other never fire.
 const pendingConnections = new Map<string, Promise<TelegramClient | null>>();
+const clientFailures = new Map<string, { count: number; firstAt: number }>();
+
+function clearClientFailure(accountId: string) {
+  clientFailures.delete(accountId);
+}
+
+async function resetStaleClient(accountId: string, client: TelegramClient | undefined) {
+  clientFailures.delete(accountId);
+  clientCache.delete(accountId);
+  if (client) {
+    try { await client.destroy(); } catch {}
+  }
+}
 
 /**
  * Registers an already-authenticated client (the one used during `+ Add
@@ -448,6 +461,7 @@ export function getCachedTelegramClient(telegramAccountId: string): TelegramClie
 }
 
 export async function destroyTelegramClient(telegramAccountId: string): Promise<void> {
+  clearClientFailure(telegramAccountId);
   const client = clientCache.get(telegramAccountId);
   clientCache.delete(telegramAccountId);
   if (client) {
@@ -468,18 +482,48 @@ let keepAliveTimer: ReturnType<typeof setInterval> | undefined;
 function startKeepAlive(): void {
   if (keepAliveTimer) return;
   keepAliveTimer = setInterval(async () => {
-    for (const client of clientCache.values()) {
-      if (!client.connected) continue;
-      try {
-        await Promise.race([
-          client.getDialogs({ limit: 1 }),
-          new Promise((resolve) => setTimeout(resolve, 8000)),
-        ]);
-      } catch {
-        // A failed keep-alive is harmless; the watchdog reconnects if needed.
-      }
-    }
-  }, 45_000);
+    await Promise.allSettled(
+      [...clientCache.values()].map(async (client) => {
+        if (!client.connected) return;
+        try {
+          await Promise.race([
+            client.getDialogs({ limit: 1 }),
+            new Promise((resolve) => setTimeout(resolve, 8000)),
+          ]);
+        } catch {
+          // A failed keep-alive is harmless; the watchdog reconnects if needed.
+        }
+      })
+    );
+  }, 30_000);
+}
+
+const withTimeout = async <T>(promise: Promise<T>, ms: number): Promise<T> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timeout after ${ms}ms`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+};
+
+type ActivateResult = 'ok' | 'offline' | 'dead';
+
+function isAuthDeadError(err: any): boolean {
+  const msg = String(err?.errorMessage || err?.message || '').toUpperCase();
+  return (
+    msg.includes('AUTH_KEY_UNREGISTERED') ||
+    msg.includes('AUTH_KEY_INVALID') ||
+    msg.includes('SESSION_REVOKED') ||
+    msg.includes('SESSION_EXPIRED') ||
+    msg.includes('USER_DEACTIVATED') ||
+    msg.includes('USER_DEACTIVATED_BAN')
+  );
 }
 
 /**
@@ -487,22 +531,26 @@ function startKeepAlive(): void {
  * `updates.GetState` registers this connection for update delivery — without
  * it some sessions stay connected but never receive live events.
  */
-async function activateClient(client: TelegramClient): Promise<boolean> {
+async function activateClient(client: TelegramClient): Promise<ActivateResult> {
   try {
     if (!client.connected) {
-      await client.connect();
+      await withTimeout(client.connect(), 25000);
     }
-    if (!client.connected) return false;
+    if (!client.connected) return 'offline';
     // Caches the self input peer (needed by the event dispatcher) and confirms
     // the session is still authorised.
-    await client.getMe();
+    await withTimeout(client.getMe(), 15000);
     try {
-      await client.invoke(new Api.updates.GetState());
+      await withTimeout(client.invoke(new Api.updates.GetState()), 10000);
     } catch {}
-    return client.connected;
+    return client.connected ? 'ok' : 'offline';
   } catch (err) {
+    if (isAuthDeadError(err)) {
+      console.warn('[telegram] Session is no longer valid:', err);
+      return 'dead';
+    }
     console.warn('[telegram] Failed to activate client:', err);
-    return false;
+    return 'offline';
   }
 }
 
@@ -510,15 +558,35 @@ export async function getActiveTelegramClient(telegramAccountId: string): Promis
   const cached = clientCache.get(telegramAccountId);
   if (cached) {
     if (cached.connected) {
+      clearClientFailure(telegramAccountId);
       startKeepAlive();
       return cached;
     }
     // Reconnect the SAME instance so already-registered event handlers survive.
-    if (await activateClient(cached)) return cached;
+    const status = await activateClient(cached);
+    if (status === 'ok') {
+      clearClientFailure(telegramAccountId);
+      startKeepAlive();
+      return cached;
+    }
+    if (status === 'dead') {
+      clearClientFailure(telegramAccountId);
+      clientCache.delete(telegramAccountId);
+      try { await cached.destroy(); } catch {}
+      await deleteSession(telegramAccountId).catch(() => {});
+      return null;
+    }
+    const f = clientFailures.get(telegramAccountId) || { count: 0, firstAt: Date.now() };
+    f.count += 1;
+    clientFailures.set(telegramAccountId, f);
+    // After long/stuck disconnection, recreate the client instance from session.
+    if (f.count >= 4 || Date.now() - f.firstAt > 90_000) {
+      console.warn('[telegram] Resetting stale client after repeated failures:', telegramAccountId);
+      await resetStaleClient(telegramAccountId, cached);
+    }
+    return null;
   }
-  const newClient = await reconnect(telegramAccountId);
-  if (newClient) clientCache.set(telegramAccountId, newClient);
-  return newClient;
+  return reconnect(telegramAccountId);
 }
 
 /**
@@ -533,9 +601,27 @@ export async function reconnect(telegramAccountId: string): Promise<TelegramClie
     // Prefer the existing instance so live event handlers keep working.
     const cached = clientCache.get(telegramAccountId);
     if (cached) {
-      if (await activateClient(cached)) return cached;
-      clientCache.delete(telegramAccountId);
-      try { await cached.destroy(); } catch {}
+      const status = await activateClient(cached);
+      if (status === 'ok') {
+        clearClientFailure(telegramAccountId);
+        startKeepAlive();
+        return cached;
+      }
+      if (status === 'dead') {
+        clearClientFailure(telegramAccountId);
+        clientCache.delete(telegramAccountId);
+        try { await cached.destroy(); } catch {}
+        await deleteSession(telegramAccountId).catch(() => {});
+        return null;
+      }
+      const f = clientFailures.get(telegramAccountId) || { count: 0, firstAt: Date.now() };
+      f.count += 1;
+      clientFailures.set(telegramAccountId, f);
+      if (f.count >= 4 || Date.now() - f.firstAt > 90_000) {
+        console.warn('[telegram] Resetting stale client after repeated failures:', telegramAccountId);
+        await resetStaleClient(telegramAccountId, cached);
+      }
+      return null;
     }
 
     const sessionString = await loadSession(telegramAccountId);
@@ -548,21 +634,29 @@ export async function reconnect(telegramAccountId: string): Promise<TelegramClie
 
     try {
       const client = new TelegramClient(new StringSession(sessionString), API_ID, API_HASH, {
-        connectionRetries: 3,
+        connectionRetries: 8,
         useWSS: true,
         deviceModel: 'Desktop Windows',
         systemVersion: 'Windows 11',
         appVersion: '1.0.0',
       });
-      const ok = await activateClient(client);
-      if (!ok) {
-        console.warn('[telegram] reconnect: client.connected is false for account:', telegramAccountId);
-        try { await client.destroy(); } catch {}
-        return null;
+      const status = await activateClient(client);
+      if (status === 'ok') {
+        clearClientFailure(telegramAccountId);
+        clientCache.set(telegramAccountId, client);
+        startKeepAlive();
+        return client;
       }
-      clientCache.set(telegramAccountId, client);
-      startKeepAlive();
-      return client;
+      try { await client.destroy(); } catch {}
+      if (status === 'dead') {
+        clearClientFailure(telegramAccountId);
+        await deleteSession(telegramAccountId).catch(() => {});
+      } else {
+        const f = clientFailures.get(telegramAccountId) || { count: 0, firstAt: Date.now() };
+        f.count += 1;
+        clientFailures.set(telegramAccountId, f);
+      }
+      return null;
     } catch (err) {
       console.warn('[telegram] reconnect failed for account:', telegramAccountId, err);
       return null;

@@ -13,11 +13,17 @@ export function registerAuthFailureHandler(handler: () => void) {
   authFailureHandler = handler;
 }
 
-async function request<T>(path: string, options: RequestInit = {}, isRetry = false): Promise<T> {
+async function request<T>(path: string, options: RequestInit = {}, isRetry = false, attempt = 0): Promise<T> {
+  const method = (options.method || 'GET').toUpperCase();
+  const isGet = method === 'GET';
+  // Reads (chat lists, message pages) can be large on a slow link; writes stay
+  // snappy so a failed action surfaces quickly. The UI never blocks on this
+  // because chat lists are published progressively.
+  const timeoutMs = isGet ? 15000 : 10000;
   const controller = new AbortController();
   const timer = setTimeout(() => {
-    controller.abort(new Error('Request timed out after 10 seconds'));
-  }, 10000);
+    controller.abort(new Error(`Request timed out after ${timeoutMs / 1000} seconds`));
+  }, timeoutMs);
 
   try {
     const { accessToken } = await loadAuthTokens();
@@ -35,19 +41,35 @@ async function request<T>(path: string, options: RequestInit = {}, isRetry = fal
       // Access token expired — try a refresh once, then retry the request.
       const refreshed = await tryRefresh();
       if (refreshed) {
-        return request<T>(path, options, true);
+        return request<T>(path, options, true, attempt);
       }
       if (authFailureHandler) authFailureHandler();
     }
 
     if (!res.ok) {
       const body = await res.json().catch(() => ({}));
-      throw new Error(body.error || `Request failed: ${res.status}`);
+      const err: any = new Error(body.error || `Request failed: ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
 
     return res.json();
   } catch (err: any) {
-    if (err.name === 'AbortError' || err.message?.includes('aborted')) {
+    const status = err?.status;
+    const isAbort = err?.name === 'AbortError' || err?.message?.includes('aborted');
+    const retryable =
+      isGet &&
+      !isRetry &&
+      attempt < 2 &&
+      (isAbort || !status || status >= 500);
+
+    if (retryable) {
+      const delay = 300 * Math.pow(2, attempt) + Math.round(Math.random() * 200);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      return request<T>(path, options, isRetry, attempt + 1);
+    }
+
+    if (isAbort) {
       throw new Error('Server request timed out. Please verify the backend server and MongoDB database are reachable.');
     }
     throw err;
@@ -190,20 +212,31 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ isTransferred }),
     }),
+  applyMutations: (mutations: Array<{ queueId?: number; type: string; id: string; payload?: any }>) =>
+    request<{ results: Array<{ id: any; ok: boolean; error?: string }> }>('/sync/mutations', {
+      method: 'POST',
+      body: JSON.stringify({ mutations }),
+    }),
 
   listChats: (params: {
     scope?: 'mine' | 'all';
     filter?: 'all' | 'repeated' | 'transferred' | 'mine' | 'unread' | 'archived' | 'blocked';
     q?: string;
     includeArchived?: boolean;
+    updatedSince?: string;
+    before?: string;
+    limit?: number;
   }) => {
     const clean: Record<string, string> = {};
     if (params.scope) clean.scope = params.scope;
     if (params.filter) clean.filter = params.filter;
     if (params.q) clean.q = params.q;
     if (params.includeArchived) clean.includeArchived = 'true';
+    if (params.updatedSince) clean.updatedSince = params.updatedSince;
+    if (params.before) clean.before = params.before;
+    if (params.limit) clean.limit = String(params.limit);
     const qs = new URLSearchParams(clean).toString();
-    return request<{ chats: any[] }>(`/chats?${qs}`);
+    return request<{ chats: any[]; serverTime?: string }>(`/chats?${qs}`);
   },
 
   /**
@@ -232,8 +265,10 @@ export const api = {
     request<{ note: any }>(`/contacts/${id}/notes`, { method: 'POST', body: JSON.stringify({ text }) }),
 
   listTemplates: () => request<{ templates: any[] }>('/templates'),
-  createTemplate: (title: string, body: string) =>
-    request<{ template: any }>('/templates', { method: 'POST', body: JSON.stringify({ title, body }) }),
+  createTemplate: (payload: { title: string; body: string; media?: any[]; savedMessageIds?: number[] }) =>
+    request<{ template: any }>('/templates', { method: 'POST', body: JSON.stringify(payload) }),
+  deleteTemplate: (id: string) =>
+    request<{ ok: true }>(`/templates/${id}`, { method: 'DELETE' }),
 
   createActivationCode: (maxUses: number, expiresAt?: string) =>
     request<{ activationCode: any }>('/owner/activation-codes', {
